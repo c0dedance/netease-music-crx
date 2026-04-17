@@ -18,7 +18,7 @@ import ShuffleIcon from "@mui/icons-material/Shuffle";
 import CompareArrowsIcon from "@mui/icons-material/CompareArrows";
 import store, * as storeUtils from "./store";
 import SelectPlaylist from "./SelectPlaylist";
-import { PLAY_MODE, PLAYLIST_TYPE, formatScondTime } from "../utils";
+import { PLAY_MODE, PLAYLIST_TYPE, formatScondTime } from "~utils";
 
 export default function Player() {
   const snap = useSnapshot(store);

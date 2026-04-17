@@ -2,22 +2,18 @@ import * as cookieUtils from "@tinyhttp/cookie";
 
 export const DOMAIN = "https://music.163.com";
 
-// 剪裁图片
 export const IMAGE_CLIP = "?param=40y40";
 
-// 推荐歌单数量
 export const LEN_PLAYLIST_REC = 3;
 
-// 歌单类型
 export const PLAYLIST_TYPE = {
   TOP: 1,
   RECOMMEND: 2,
   CRATE: 3,
   FAVORIATE: 4,
   CLOUD: 5,
-};
+} as const;
 
-// 榜单
 export const PLAYLIST_TOP = [
   {
     id: 19723756,
@@ -80,22 +76,21 @@ export const EMPTY_AUDIO_STATE = {
   loadPercentage: 0,
 };
 
-// 播放模式
 export const PLAY_MODE = {
-  LOOP: "LOOP", // 循环
-  SHUFFLE: "SHUFFLE", // 随机
-  ONE: "ONE", // 单曲循环
-};
+  LOOP: "LOOP",
+  SHUFFLE: "SHUFFLE",
+  ONE: "ONE",
+} as const;
 
 export const COMMON_PROPS = {
-  userId: null,
+  userId: null as number | null,
   vip: false,
   audioPlaying: false,
   volume: 1,
   playMode: PLAY_MODE.LOOP,
-  playlists: [],
-  selectedPlaylist: null,
-  selectedSong: null,
+  playlists: [] as unknown[],
+  selectedPlaylist: null as unknown,
+  selectedSong: null as unknown,
 };
 
 const LOG_LEVEL = {
@@ -103,46 +98,45 @@ const LOG_LEVEL = {
   debug: 1,
   info: 2,
   error: 3,
-};
+} as const;
 
 export const logger = {
   level: process.env.NODE_ENV === "development" ? "debug" : "info",
-  log(level, ...args) {
+  log(level: keyof typeof LOG_LEVEL, ...args: unknown[]) {
     if (level === "error") {
       console.error(...args);
       return;
     }
     const levelValue = LOG_LEVEL[level];
-    const configLevelValue = LOG_LEVEL[logger.level];
+    const configLevelValue = LOG_LEVEL[logger.level as keyof typeof LOG_LEVEL];
     if (levelValue >= configLevelValue) {
       console.log(...args);
     }
   },
-  verbose(...args) {
+  verbose(...args: unknown[]) {
     logger.log("verbose", ...args);
   },
-  debug(...args) {
+  debug(...args: unknown[]) {
     logger.log("debug", ...args);
   },
-  info(...args) {
+  info(...args: unknown[]) {
     logger.log("info", ...args);
   },
-  error(...args) {
+  error(...args: unknown[]) {
     logger.log("error", ...args);
   },
 };
 
-globalThis.logger = logger;
+(globalThis as unknown as { logger: typeof logger }).logger = logger;
 
-// 格式化秒 90 -> 1:30
-export function formatScondTime(timeInSeconds) {
+export function formatScondTime(timeInSeconds: number) {
   const minutes = Math.floor(timeInSeconds / 60);
   const seconds = (timeInSeconds % 60).toFixed();
   return minutes + ":" + ("00" + seconds).slice(-2);
 }
 
-export async function sleep(ms) {
-  return new Promise((resolve) => {
+export async function sleep(ms: number) {
+  return new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
 }
@@ -152,10 +146,10 @@ export function randChinaIp() {
   return `113.88.${rand()}.${rand()}`;
 }
 
-export function race(values) {
-  return new Promise((resolve, reject) => {
+export function race<T>(values: Promise<T>[]) {
+  return new Promise<T>((resolve, reject) => {
     let rejected = 0;
-    const errors = Array.from(Array(values.length));
+    const errors: unknown[] = Array.from(Array(values.length));
 
     values.forEach((value, index) => {
       Promise.resolve(value)
@@ -183,15 +177,18 @@ const OMIT_COOKIE_KEYS = [
   "Domain",
 ];
 
-export function parseCookies(cookieValues) {
-  return cookieValues.reduce((acc, cur) => {
-    const obj = cookieUtils.parse(cur);
+export function parseCookies(cookieValues: string[]) {
+  return cookieValues.reduce<Record<string, string>>((acc, cur) => {
+    const obj = cookieUtils.parse(cur) as Record<string, string>;
     OMIT_COOKIE_KEYS.forEach((k) => delete obj[k]);
     return Object.assign(acc, obj);
   }, {});
 }
 
-export function serializeCookies(cookieObj, withOptions = false) {
+export function serializeCookies(
+  cookieObj: Record<string, string>,
+  withOptions = false
+) {
   let result = Object.keys(cookieObj)
     .map((k) => cookieUtils.serialize(k, cookieObj[k]))
     .join("; ");
@@ -211,8 +208,8 @@ export function serializeCookies(cookieObj, withOptions = false) {
   return result;
 }
 
-export function chunkArr(arr, len) {
-  const chunks = [];
+export function chunkArr<T>(arr: T[], len: number) {
+  const chunks: T[][] = [];
   let i = 0;
   const n = arr.length;
 
@@ -223,7 +220,7 @@ export function chunkArr(arr, len) {
   return chunks;
 }
 
-export function shuffleArr(array) {
+export function shuffleArr<T>(array: T[]) {
   const _array = array.slice();
   for (let i = _array.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
