@@ -23,9 +23,9 @@ export default function Home() {
       {!snap.userId && (
         <Box sx={{ p: 3, textAlign: "center", background: "white" }}>
           <Link href="#" onClick={() => navigate("/login", { replace: true })}>
-            登录
+            网页版登录并同步
           </Link>
-          后获取个性化推荐及我的歌单
+          后可获取个性化推荐及我的歌单
         </Box>
       )}
     </Box>

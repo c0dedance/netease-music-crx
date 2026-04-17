@@ -288,24 +288,22 @@ export async function unlikeSong() {
   }
 }
 
-export async function login(phone: string, password: string) {
-  const res = await api.cellphoneLogin(phone, password);
-  if (res.code === 200) {
-    const { userId, vipType } = res.profile;
-    Object.assign(store, { userId, vip: vipType > 0 });
-    return { userId, message: "登录成功" };
-  } else {
-    throw new Error(res.message);
+/** 使用已在 music.163.com 网页版登录后的 Cookie（扩展请求携带 credentials:include）。 */
+export async function syncLoginFromWebCookie() {
+  const res = await api.loginRefresh();
+  if (res.code !== 200) {
+    throw new Error(
+      "未检测到网页版登录态，请先在浏览器打开 music.163.com 完成登录"
+    );
   }
-}
-
-export async function captchaSent(phone: string) {
-  const res = await api.captchaSent(phone);
-  if (res.code === 200) {
-    return { message: "短信发送成功" };
-  } else {
-    throw new Error(res.message);
+  const u = await api.getUser();
+  if (u.code !== 200 || !u?.profile) {
+    throw new Error("无法获取账号信息，请确认已在网页版登录");
   }
+  const { userId, vipType } = u.profile;
+  Object.assign(store, { userId, vip: vipType > 0 });
+  await persistSave();
+  return refreshPlaylists();
 }
 
 export async function logout() {

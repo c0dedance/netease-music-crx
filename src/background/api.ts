@@ -25,7 +25,7 @@ function createRequester() {
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
       },
-      credentials: "same-origin",
+      credentials: "include",
       body: createQueryParams(data),
     });
     const result = await res.json();
@@ -36,30 +36,10 @@ function createRequester() {
   }
   return {
     code301(): Promise<void> | void {},
-    cellphoneLogin(phone: string, captcha: string) {
-      return createRequest({
-        url: "/weapi/login/cellphone",
-        data: {
-          phone,
-          captcha,
-          countrycode: "86",
-          rememberLogin: "true",
-        },
-      });
-    },
     loginRefresh() {
       return createRequest({
         url: "/weapi/login/token/refresh",
         data: {},
-      });
-    },
-    captchaSent(phone: string) {
-      return createRequest({
-        url: "/weapi/sms/captcha/sent",
-        data: {
-          cellphone: phone,
-          ctcode: "86",
-        },
       });
     },
     getUser() {

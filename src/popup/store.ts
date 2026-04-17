@@ -56,12 +56,8 @@ export function unlikeSong() {
   return doAction("unlikeSong");
 }
 
-export function login(phone: string, captcha: string) {
-  return doAction("login", [phone, captcha]);
-}
-
-export function captchaSent(phone: string) {
-  return doAction("captchaSent", [phone]);
+export function syncLoginFromWebCookie() {
+  return doAction("syncLoginFromWebCookie");
 }
 
 export function refreshPlaylists() {
