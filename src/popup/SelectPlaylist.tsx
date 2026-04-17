@@ -7,7 +7,7 @@ import RadioGroup from "@mui/material/RadioGroup";
 import FormControlLabel from "@mui/material/FormControlLabel";
 import Typography from "@mui/material/Typography";
 import store from "./store";
-import { PLAYLIST_TYPE } from "../utils";
+import { PLAYLIST_TYPE } from "~utils";
 
 export default function SelectPlaylist({ open, onClose, onChange, title }) {
   const { playlists } = useSnapshot(store);

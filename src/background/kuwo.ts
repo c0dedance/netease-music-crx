@@ -1,3 +1,5 @@
+// @ts-nocheck
+
 const { encryptQuery } = kwDes();
 
 const TOKEN_TTL = 30 * 60 * 1000;

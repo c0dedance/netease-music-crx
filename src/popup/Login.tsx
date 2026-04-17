@@ -8,7 +8,7 @@ import Alert from "@mui/material/Alert";
 import TextField from "@mui/material/TextField";
 import Button from "@mui/material/Button";
 import store, * as storeUtils from "./store";
-import { DOMAIN, sleep } from "../utils";
+import { DOMAIN, sleep } from "~utils";
 
 export default function Login() {
   const snap = useSnapshot(store);
@@ -43,7 +43,9 @@ export default function Login() {
       await storeUtils.login(phone, captcha);
       await storeUtils.refreshPlaylists();
       navigate("/", { replace: true });
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   };
   return (
     <Box sx={{ width: 400, m: 4 }}>

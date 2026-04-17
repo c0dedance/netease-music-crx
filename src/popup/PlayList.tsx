@@ -17,7 +17,7 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import Chip from "@mui/material/Chip";
 import CircularProgress from "@mui/material/CircularProgress";
-import { formatScondTime } from "../utils";
+import { formatScondTime } from "~utils";
 import store, * as storeUtils from "./store";
 
 export default function PlayList({ maxHeight }) {

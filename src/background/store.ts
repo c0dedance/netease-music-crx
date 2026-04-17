@@ -1,6 +1,7 @@
 import { proxy } from "valtio";
 
-import { loadData, saveData, sendToPopup } from "./chrome";
+import { loadData, saveData, sendToPopup } from "./persist";
+import { ensureOffscreenDocument, sendAudioMessage } from "./offscreenBridge";
 import api from "./api";
 import { getKuWoSong } from "./kuwo";
 import { getMiGuSong } from "./migu";
@@ -21,20 +22,63 @@ import {
   shuffleArr,
   race,
   randChinaIp,
-} from "../utils";
+} from "~utils";
 
-// 播放器
-const audio = new Audio();
-// 缓存歌单
-let playlistDetailStore = {};
-// 缓存歌单内歌曲
-let songsMapStore = {};
-// 播放状态
-let audioState = { ...EMPTY_AUDIO_STATE, volumeMute: null };
-// 加载歌曲时间
+type SongMapEntry = {
+  id: number;
+  name: string;
+  valid: boolean;
+  st: number;
+  vip: boolean;
+  picUrl: string;
+  artists: string;
+  duration: number;
+};
+
+type PlaylistDetail = {
+  id: number;
+  name: string;
+  type: number;
+  normalIndexes: number[];
+  invalidIndexes: number[];
+  shuffleIndexes: number[];
+};
+
+type PlaylistItem = {
+  id: number;
+  name: string;
+  type: number;
+  picUrl?: string;
+  primary?: boolean;
+};
+
+let playlistDetailStore: Record<number, PlaylistDetail> = {};
+let songsMapStore: Record<number, Record<number, SongMapEntry>> = {};
+let audioState: Record<string, unknown> = {
+  ...EMPTY_AUDIO_STATE,
+  volumeMute: null,
+};
 let songAt = 0;
 
-const store = proxy({ ...COMMON_PROPS, playing: false, dir: 1, chinaIp: null });
+const store = proxy({
+  ...COMMON_PROPS,
+  playing: false,
+  dir: 1,
+  chinaIp: null as string | null,
+});
+
+export function mergeAudioState(state: Record<string, unknown>) {
+  audioState = { ...audioState, ...state };
+}
+
+export function setAudioPlayingFromOffscreen(playing: boolean) {
+  store.audioPlaying = playing;
+}
+
+export async function handleAudioEnded() {
+  const change = await playNextSong();
+  sendToPopup({ topic: "sync", change });
+}
 
 export async function bootstrap() {
   api.code301 = reset;
@@ -42,40 +86,45 @@ export async function bootstrap() {
   await persistLoad();
   await refreshStore();
 
-  setupAudio();
+  await ensureOffscreenDocument();
+  await sendAudioMessage({
+    topic: "audio",
+    action: "setVolume",
+    volume: store.volume,
+  });
+
   listenCommand();
 
   await detectOversea();
 }
 
-export function updateAudioTime(currentTime) {
-  if (audio) {
-    audio.currentTime = currentTime;
-  }
-  audio.play();
+export async function updateAudioTime(currentTime: number) {
+  await ensureOffscreenDocument();
+  await sendAudioMessage({
+    topic: "audio",
+    action: "seek",
+    currentTime,
+  });
 }
 
 export async function togglePlaying() {
   let { audioPlaying, playing } = store;
-  if (!audio) {
-    store.audioPlaying = false;
-    store.playing = false;
-    return { audioPlaying: false };
-  }
   if (audioPlaying) {
-    audio.pause();
+    await ensureOffscreenDocument();
+    await sendAudioMessage({ topic: "audio", action: "pause" });
     playing = false;
   } else {
     if (Date.now() - songAt > 10 * 60 * 1000) {
-      const currentTime = audioState.currentTime;
+      const ct = (audioState.currentTime as number) || 0;
       await loadAndPlaySong(
-        store.selectedPlaylist,
-        store.selectedSong.id,
+        store.selectedPlaylist as PlaylistDetail,
+        (store.selectedSong as SongMapEntry).id,
         false
       );
-      updateAudioTime(currentTime);
+      await updateAudioTime(ct);
     }
-    audio.play();
+    await ensureOffscreenDocument();
+    await sendAudioMessage({ topic: "audio", action: "resume" });
     playing = true;
   }
   store.playing = playing;
@@ -85,16 +134,17 @@ export async function togglePlaying() {
 
 export function toggleMute() {
   if (store.volume === 0) {
-    updateVolume(store.volumeMute || COMMON_PROPS.volume);
+    void updateVolume((store.volumeMute as number) || COMMON_PROPS.volume);
     store.volumeMute = null;
   } else {
     store.volumeMute = store.volume;
-    updateVolume(0);
+    void updateVolume(0);
   }
 }
 
-export function updateVolume(volume) {
-  audio.volume = volume;
+export async function updateVolume(volume: number) {
+  await ensureOffscreenDocument();
+  await sendAudioMessage({ topic: "audio", action: "setVolume", volume });
   store.volume = volume;
   persistSave();
   return { volume };
@@ -110,10 +160,10 @@ export async function playNext() {
   return playNextSong();
 }
 
-export async function playSong(songId) {
+export async function playSong(songId: number) {
   store.playing = true;
   const { selectedSong, playing } = await loadAndPlaySong(
-    store.selectedPlaylist,
+    store.selectedPlaylist as PlaylistDetail,
     songId,
     false
   );
@@ -123,29 +173,32 @@ export async function playSong(songId) {
 export async function updatePlayMode() {
   const modeKeys = Object.keys(PLAY_MODE);
   const modeKeyIndex = modeKeys.findIndex(
-    (key) => PLAY_MODE[key] === store.playMode
+    (key) => PLAY_MODE[key as keyof typeof PLAY_MODE] === store.playMode
   );
   const nextModeKeyIndex =
     (modeKeyIndex + 1 + modeKeys.length) % modeKeys.length;
-  const playMode = PLAY_MODE[modeKeys[nextModeKeyIndex]];
+  const playMode =
+    PLAY_MODE[modeKeys[nextModeKeyIndex] as keyof typeof PLAY_MODE];
   store.playMode = playMode;
   persistSave();
   return { playMode };
 }
 
-export async function changePlaylist(playlistId) {
-  let songId;
+export async function changePlaylist(playlistId?: number | null) {
+  let songId: number | undefined;
   if (!playlistId) {
     const persistData = await loadData();
     if (persistData?.playlistId) {
-      playlistId = persistData.playlistId;
-      songId = persistData.songId;
+      playlistId = persistData.playlistId as number;
+      songId = persistData.songId as number;
     }
   }
-  let playlist = store.playlists.find((playlist) => playlist.id === playlistId);
+  let playlist = store.playlists.find(
+    (p: PlaylistItem) => p.id === playlistId
+  ) as PlaylistItem | undefined;
   if (!playlist) {
-    playlist = store.playlists[0];
-    songId = null;
+    playlist = store.playlists[0] as PlaylistItem;
+    songId = undefined;
   }
   const selectedPlaylist = await loadPlaylistDetails(playlist);
   if (!songId || !selectedPlaylist.normalIndexes.find((v) => v === songId)) {
@@ -162,7 +215,7 @@ export async function changePlaylist(playlistId) {
     .then(({ selectedSong }) => {
       sendToPopup({ topic: "sync", change: { selectedSong } });
     })
-    .catch((err) => {
+    .catch((err: Error) => {
       sendToPopup({ topic: "error", message: err.message });
     });
   store.selectedPlaylist = selectedPlaylist;
@@ -171,29 +224,31 @@ export async function changePlaylist(playlistId) {
 
 export async function loadSongsMap() {
   const { selectedPlaylist } = store;
-  if (!selectedPlaylist?.id) return {};
-  let songsMap = songsMapStore[selectedPlaylist.id];
+  if (!selectedPlaylist || !(selectedPlaylist as PlaylistDetail).id) return {};
+  const pl = selectedPlaylist as PlaylistDetail;
+  let songsMap = songsMapStore[pl.id];
   if (songsMap) {
     return songsMap;
   }
-  const tracks = await loadTracks(selectedPlaylist.normalIndexes);
+  const tracks = await loadTracks(pl.normalIndexes);
   songsMap = tracksToSongsMap(tracks);
-  songsMapStore[selectedPlaylist.id] = songsMap;
+  songsMapStore[pl.id] = songsMap;
   return songsMap;
 }
 
-export async function likeSong(playlistId) {
+export async function likeSong(playlistId?: number) {
   const { selectedSong, playlists } = store;
   if (!selectedSong) throw new Error("无选中歌曲");
-  if (!playlistId) {
-    playlistId = playlists.find((v) => v.primary)?.id;
+  let pid = playlistId;
+  if (!pid) {
+    pid = (playlists as PlaylistItem[]).find((v) => v.primary)?.id;
   } else {
-    playlistId = playlists.find((v) => v.id === playlistId)?.id;
+    pid = (playlists as PlaylistItem[]).find((v) => v.id === pid)?.id;
   }
-  if (!playlistId) throw new Error("无法定位当前歌单");
-  const res = await api.likeSong(playlistId, selectedSong.id, true);
+  if (!pid) throw new Error("无法定位当前歌单");
+  const res = await api.likeSong(pid, (selectedSong as SongMapEntry).id, true);
   if (res.code === 200) {
-    refreshPlaylistDetails(playlistId);
+    await refreshPlaylistDetails(pid);
     return { message: "收藏成功" };
   } else {
     throw new Error(res.message);
@@ -203,31 +258,37 @@ export async function likeSong(playlistId) {
 export async function unlikeSong() {
   const { selectedSong, selectedPlaylist } = store;
   if (!selectedSong) throw new Error("无选中歌曲");
-  const deleteSongId = selectedSong.id;
-  const selectedPlaylistId = selectedPlaylist.id;
-  const nextSongId = getNextSongId(selectedPlaylist, deleteSongId);
-  if (nextSongId === selectedSong.id)
+  const deleteSongId = (selectedSong as SongMapEntry).id;
+  const selectedPlaylistId = (selectedPlaylist as PlaylistDetail).id;
+  const nextSongId = getNextSongId(
+    selectedPlaylist as PlaylistDetail,
+    deleteSongId
+  );
+  if (nextSongId === (selectedSong as SongMapEntry).id)
     throw new Error("无法取消收藏歌单中的唯一一首歌曲");
   const res = await api.likeSong(selectedPlaylistId, deleteSongId, false);
   if (res.code === 200) {
-    const playlist = store.playlists.find((v) => v.id === selectedPlaylistId);
-    const selectedPlaylist = await loadPlaylistDetails(playlist);
-    const { selectedSong } = await loadAndPlaySong(
-      selectedPlaylist,
-      nextSongId
+    const playlist = (store.playlists as PlaylistItem[]).find(
+      (v) => v.id === selectedPlaylistId
     );
+    const sp = await loadPlaylistDetails(playlist!);
+    const out = await loadAndPlaySong(sp, nextSongId);
     sendToPopup({
       topic: "changeSongsMap",
       songId: deleteSongId,
       op: "remove",
     });
-    return { selectedSong, selectedPlaylist, message: "取消收藏成功" };
+    return {
+      selectedSong: out.selectedSong,
+      selectedPlaylist: out.selectedPlaylist,
+      message: "取消收藏成功",
+    };
   } else {
     throw new Error(res.message);
   }
 }
 
-export async function login(phone, password) {
+export async function login(phone: string, password: string) {
   const res = await api.cellphoneLogin(phone, password);
   if (res.code === 200) {
     const { userId, vipType } = res.profile;
@@ -238,7 +299,7 @@ export async function login(phone, password) {
   }
 }
 
-export async function captchaSent(phone) {
+export async function captchaSent(phone: string) {
   const res = await api.captchaSent(phone);
   if (res.code === 200) {
     return { message: "短信发送成功" };
@@ -254,10 +315,14 @@ export async function logout() {
 
 export async function refreshPlaylists() {
   playlistDetailStore = {};
-  globalThis.playlistDetailStore = playlistDetailStore;
+  (
+    globalThis as unknown as { playlistDetailStore: typeof playlistDetailStore }
+  ).playlistDetailStore = playlistDetailStore;
 
   songsMapStore = {};
-  globalThis.songsMapStore = songsMapStore;
+  (
+    globalThis as unknown as { songsMapStore: typeof songsMapStore }
+  ).songsMapStore = songsMapStore;
 
   if (store.userId) {
     store.playlists = await loadPlaylists();
@@ -284,13 +349,13 @@ function listenCommand() {
     console.log(`Command: ${command}`);
     switch (command) {
       case "playNext":
-        playNext();
+        void playNext();
         break;
       case "playPrev":
-        playPrev();
+        void playPrev();
         break;
       case "togglePlaying":
-        togglePlaying();
+        void togglePlaying();
         break;
       default:
         break;
@@ -304,8 +369,8 @@ function persistSave() {
     volume,
     playMode,
     chinaIp,
-    playlistId: selectedPlaylist?.id || null,
-    songId: selectedSong?.id || null,
+    playlistId: (selectedPlaylist as PlaylistDetail | null)?.id || null,
+    songId: (selectedSong as SongMapEntry | null)?.id || null,
   };
   return saveData(data);
 }
@@ -317,7 +382,11 @@ async function persistLoad() {
       volume = COMMON_PROPS.volume,
       playMode = COMMON_PROPS.playMode,
       chinaIp = null,
-    } = data;
+    } = data as {
+      volume?: number;
+      playMode?: string;
+      chinaIp?: string | null;
+    };
     logger.debug("persist.load", data);
     Object.assign(store, { volume, playMode, chinaIp });
   }
@@ -356,9 +425,9 @@ async function refreshLogin() {
     return;
   }
   if (store.userId === null) {
-    const res = await api.getUser();
-    if (res.code === 200 && res?.profile) {
-      const { userId, vipType } = res.profile;
+    const u = await api.getUser();
+    if (u.code === 200 && u?.profile) {
+      const { userId, vipType } = u.profile;
       Object.assign(store, { userId, vip: vipType > 0 });
     } else {
       await reset();
@@ -398,12 +467,22 @@ async function loadRecommendResourcePlaylist() {
     }
     return res.recommend
       .slice(0, LEN_PLAYLIST_REC)
-      .map(({ id, picUrl, name }) => ({
-        id,
-        picUrl: picUrl + IMAGE_CLIP,
-        name,
-        type: PLAYLIST_TYPE.RECOMMEND,
-      }));
+      .map(
+        ({
+          id,
+          picUrl,
+          name,
+        }: {
+          id: number;
+          picUrl: string;
+          name: string;
+        }) => ({
+          id,
+          picUrl: picUrl + IMAGE_CLIP,
+          name,
+          type: PLAYLIST_TYPE.RECOMMEND,
+        })
+      );
   } catch (err) {
     logger.error("loadRecommendResourcePlaylist.err", err);
     throw new Error("获取推荐歌单失败");
@@ -412,13 +491,25 @@ async function loadRecommendResourcePlaylist() {
 
 async function loadUserPlaylist() {
   try {
-    const res = await api.getUserPlaylist(store.userId);
+    const res = await api.getUserPlaylist(store.userId as number);
     if (res.code !== 200) {
       logger.error("loadUserPlaylist.error", res.message);
       throw new Error(res.message);
     }
     return res.playlist.map(
-      ({ id, coverImgUrl, name, userId, specialType }) => {
+      ({
+        id,
+        coverImgUrl,
+        name,
+        userId,
+        specialType,
+      }: {
+        id: number;
+        coverImgUrl: string;
+        name: string;
+        userId: number;
+        specialType: number;
+      }) => {
         let type = PLAYLIST_TYPE.FAVORIATE;
         if (userId === store.userId) {
           type = PLAYLIST_TYPE.CRATE;
@@ -438,18 +529,34 @@ async function loadUserPlaylist() {
   }
 }
 
-async function loadPlaylistDetails(playlist) {
+async function loadPlaylistDetails(
+  playlist: PlaylistItem
+): Promise<PlaylistDetail> {
   try {
     let cachedPlaylistDetail = playlistDetailStore[playlist.id];
     if (cachedPlaylistDetail) return cachedPlaylistDetail;
-    let normalIndexes = [];
-    const mapSong1 = (song) => {
-      const { id, name, album: al, artists: ar, duration, fee } = song;
+    let normalIndexes: number[] = [];
+    const mapSong1 = (song: Record<string, unknown>) => {
+      const {
+        id,
+        name,
+        album: al,
+        artists: ar,
+        duration,
+        fee,
+      } = song as {
+        id: number;
+        name: string;
+        album: unknown;
+        artists: unknown;
+        duration: number;
+        fee: number;
+      };
       return { id, name, al, ar, dt: duration, st: 0, fee };
     };
-    const dealTracks = (tracks) => {
+    const dealTracks = (tracks: Record<string, unknown>[]) => {
       const songsMap = tracksToSongsMap(tracks);
-      normalIndexes = tracks.map((v) => v.id);
+      normalIndexes = tracks.map((v) => v.id as number);
       songsMapStore[playlist.id] = songsMap;
     };
     if (playlist.id === PLAYLIST_REC_SONGS.id) {
@@ -472,8 +579,22 @@ async function loadPlaylistDetails(playlist) {
       try {
         const songs = await loadCloudSongs();
         dealTracks(
-          songs.map((song) => {
-            const { songName: name, songId: id, simpleSong, artist } = song;
+          songs.map((song: Record<string, unknown>) => {
+            const {
+              songName: name,
+              songId: id,
+              simpleSong,
+              artist,
+            } = song as {
+              songName: string;
+              songId: number;
+              simpleSong?: {
+                al?: { picUrl?: string };
+                ar?: { name: string }[];
+                dt?: number;
+              };
+              artist: string;
+            };
             const picUrl = simpleSong?.al?.picUrl || "";
             const ar = Array.isArray(simpleSong?.ar)
               ? simpleSong?.ar
@@ -490,14 +611,14 @@ async function loadPlaylistDetails(playlist) {
           })
         );
       } catch (err) {
-        logger.error("loadCloudSongs.error", err.message);
-        throw new Error(err.message);
+        logger.error("loadCloudSongs.error", (err as Error).message);
+        throw new Error((err as Error).message);
       }
     } else {
       const res = await api.getPlaylistDetail(playlist.id);
       if (res.code === 200) {
         delete songsMapStore[playlist.id];
-        normalIndexes = res.playlist.trackIds.map((v) => v.id);
+        normalIndexes = res.playlist.trackIds.map((v: { id: number }) => v.id);
       } else {
         logger.error("getPlaylistDetail.error", playlist.id, res.message);
         throw new Error(res.message);
@@ -521,14 +642,20 @@ async function loadPlaylistDetails(playlist) {
   }
 }
 
-async function refreshPlaylistDetails(playlistId) {
-  const playlist = store.playlists.find((v) => v.id === playlistId);
+async function refreshPlaylistDetails(playlistId: number) {
+  const playlist = (store.playlists as PlaylistItem[]).find(
+    (v) => v.id === playlistId
+  );
   delete playlistDetailStore[playlistId];
-  await loadPlaylistDetails(playlist);
-  logger.debug("refreshPlaylistDetails", playlist.name);
+  await loadPlaylistDetails(playlist!);
+  logger.debug("refreshPlaylistDetails", playlist!.name);
 }
 
-async function loadAndPlaySong(playlistDetail, songId, failable = true) {
+async function loadAndPlaySong(
+  playlistDetail: PlaylistDetail,
+  songId: number,
+  failable = true
+) {
   const { normalIndexes, invalidIndexes } = playlistDetail;
   let songsMap = songsMapStore[playlistDetail.id];
   if (!songsMap || !songsMap[songId]) {
@@ -536,7 +663,7 @@ async function loadAndPlaySong(playlistDetail, songId, failable = true) {
     songsMap = tracksToSongsMap(tracks);
   }
   const song = songsMap[songId];
-  let url;
+  let url: string;
   try {
     if (!song || !song.valid) {
       throw new Error("歌曲无法播放");
@@ -554,7 +681,7 @@ async function loadAndPlaySong(playlistDetail, songId, failable = true) {
       if (res.code !== 200) {
         throw new Error(res.message);
       }
-      url = res.data.map((v) => v.url)[0];
+      url = res.data.map((v: { url: string }) => v.url)[0];
       if (!url) {
         throw new Error("获取资源失败");
       }
@@ -573,7 +700,12 @@ async function loadAndPlaySong(playlistDetail, songId, failable = true) {
     persistSave();
     return change;
   } catch (err) {
-    logger.error("loadSongDetail.error", song.id, song.name, err.message);
+    logger.error(
+      "loadSongDetail.error",
+      song.id,
+      song.name,
+      (err as Error).message
+    );
     if (song) {
       song.valid = false;
       sendToPopup({ topic: "changeSongsMap", songId, op: "invalid" });
@@ -587,15 +719,15 @@ async function loadAndPlaySong(playlistDetail, songId, failable = true) {
   }
 }
 
-async function loadTracks(ids) {
+async function loadTracks(ids: number[]) {
   const chunkIds = chunkArr(ids, 250);
   const chunkTracks = await Promise.all(
-    chunkIds.map(async (ids) => {
-      const res = await api.getSongDetail(ids);
+    chunkIds.map(async (idsChunk) => {
+      const res = await api.getSongDetail(idsChunk);
       if (res.code === 200) {
         const { songs, privileges } = res;
-        return songs.map((song, index) => {
-          song.st = privileges[index].st;
+        return songs.map((song: Record<string, unknown>, index: number) => {
+          (song as { st: number }).st = privileges[index].st;
           return song;
         });
       } else {
@@ -608,12 +740,13 @@ async function loadTracks(ids) {
 }
 
 async function loadCloudSongs() {
-  let songs = [];
-  while (true) {
+  let songs: unknown[] = [];
+  let hasMore = true;
+  while (hasMore) {
     const res = await api.getCloudSongs();
     if (res.code === 200) {
       songs = [...songs, ...res.data];
-      if (!res.hasMore) break;
+      hasMore = !!res.hasMore;
     } else {
       throw new Error(res.message);
     }
@@ -622,8 +755,8 @@ async function loadCloudSongs() {
 }
 
 async function playNextSong() {
-  const { selectedPlaylist } = store;
-  let songId = store.selectedSong.id;
+  const selectedPlaylist = store.selectedPlaylist as PlaylistDetail;
+  let songId = (store.selectedSong as SongMapEntry).id;
   if (store.playMode !== PLAY_MODE.ONE) {
     songId = getNextSongId(selectedPlaylist, songId);
   }
@@ -634,7 +767,7 @@ async function playNextSong() {
   return { selectedSong, playing };
 }
 
-function getNextSongId(playlistDetail, songId) {
+function getNextSongId(playlistDetail: PlaylistDetail, songId: number) {
   const { playMode, dir } = store;
   const songsIndex =
     playMode === PLAY_MODE.SHUFFLE
@@ -664,13 +797,13 @@ function getNextSongId(playlistDetail, songId) {
 }
 
 async function detectOversea() {
-  const selectedPlaylistId = store.selectedPlaylist.id;
+  const selectedPlaylistId = (store.selectedPlaylist as PlaylistDetail).id;
   if (PLAYLIST_TOP[0].id !== selectedPlaylistId) {
     return;
   }
   const songsMap = await loadSongsMap();
   const ids = Object.keys(songsMap);
-  const ids2 = ids.filter((id) => songsMap[id].st === -100);
+  const ids2 = ids.filter((id) => songsMap[Number(id)].st === -100);
   if (ids2.length / ids.length < 0.25) {
     if (!store.chinaIp) return;
     logger.info("Oversea removed");
@@ -684,66 +817,21 @@ async function detectOversea() {
   await refreshStore();
 }
 
-function setupAudio() {
-  audio.volume = store.volume;
-  audio.onprogress = () => {
-    if (audio.buffered.length) {
-      const loadPercentage =
-        (audio.buffered.end(audio.buffered.length - 1) / audio.duration) * 100;
-      updateAudioState({
-        loadPercentage,
-      });
-    }
-  };
-  audio.onplay = () => {
-    store.audioPlaying = true;
-  };
-  audio.onpause = () => {
-    store.audioPlaying = false;
-  };
-  audio.oncanplay = () => {
-    updateAudioState({
-      duration: audio.duration,
-    });
-  };
-  audio.onabort = () => {
-    updateAudioState({ ...EMPTY_AUDIO_STATE });
-  };
-  audio.onended = async () => {
-    updateAudioState({ ...EMPTY_AUDIO_STATE });
-    const change = await playNextSong();
-    sendToPopup({ topic: "sync", change });
-  };
-  audio.ontimeupdate = () => {
-    updateAudioState({
-      currentTime: audio.currentTime,
-    });
-  };
-}
-async function updateAudioSrc(src, playing) {
-  audio.src = src;
+async function updateAudioSrc(src: string, playing: boolean) {
   songAt = Date.now();
-  if (playing) {
-    audio.autoplay = true;
-  } else {
-    audio.autoplay = false;
-  }
-  return new Promise((resolve, reject) => {
-    audio.onerror = () => {
-      return reject(audio.error);
-    };
-    audio.onloadedmetadata = () => {
-      return resolve();
-    };
+  await ensureOffscreenDocument();
+  const r = await sendAudioMessage({
+    topic: "audio",
+    action: "play",
+    src,
+    autoplay: playing,
   });
+  if (!r?.ok) {
+    throw new Error(r?.error || "音频加载失败");
+  }
 }
 
-function updateAudioState(state) {
-  audioState = { ...audioState, ...state };
-  sendToPopup({ topic: "audioState", audioState });
-}
-
-function tracksToSongsMap(tracks) {
+function tracksToSongsMap(tracks: Record<string, unknown>[]) {
   const songs = tracks.map((track) => {
     const {
       id,
@@ -753,7 +841,15 @@ function tracksToSongsMap(tracks) {
       dt = 0,
       st = 0,
       fee = 0,
-    } = track;
+    } = track as {
+      id: number;
+      name: string;
+      al: { picUrl?: string };
+      ar: { name: string }[];
+      dt: number;
+      st: number;
+      fee: number;
+    };
     return {
       id,
       name,
@@ -765,16 +861,15 @@ function tracksToSongsMap(tracks) {
       duration: dt,
     };
   });
-  const songsMap = songs.reduce((songsMap, song) => {
-    songsMap[song.id] = song;
-    return songsMap;
+  return songs.reduce<Record<number, SongMapEntry>>((acc, song) => {
+    acc[song.id] = song;
+    return acc;
   }, {});
-  return songsMap;
 }
 
-globalThis.audio = audio;
-globalThis.store = store;
-globalThis.refreshStore = refreshStore;
-globalThis.api = api;
+(globalThis as unknown as { store: typeof store }).store = store;
+(globalThis as unknown as { refreshStore: typeof refreshStore }).refreshStore =
+  refreshStore;
+(globalThis as unknown as { api: typeof api }).api = api;
 
 export default store;
